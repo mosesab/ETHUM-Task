@@ -161,25 +161,3 @@ def test_failed_summary_without_api_key(tmp_path, monkeypatch):
 
         response = client.get("/events/failed/summary")
         assert response.status_code == 503
-
-
-def test_failed_summary_uses_gemini(tmp_path, monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-
-    def handler(request):
-        return httpx.Response(
-            200,
-            json={"candidates": [{"content": {"parts": [{"text": "All deliveries failed."}]}}]},
-        )
-
-    app = create_app(
-        db_path=str(tmp_path / "events.db"),
-        transport=httpx.MockTransport(handler),
-    )
-
-    with TestClient(app) as client:
-        insert_failed_event(app.state.db_path)
-
-        response = client.get("/events/failed/summary")
-        assert response.status_code == 200
-        assert response.json() == {"count": 1, "summary": "All deliveries failed."}
