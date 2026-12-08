@@ -109,6 +109,22 @@ def update_event(db_path, event_id, status, attempt_count, last_error):
         )
 
 
+def recent_failures(db_path, limit=20):
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, type, attempt_count, last_error, updated_at
+            FROM events
+            WHERE status = 'failed'
+            ORDER BY updated_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+
+    return [dict(row) for row in rows]
+
+
 def pending_event_ids(db_path):
     with connect(db_path) as conn:
         rows = conn.execute(
@@ -225,6 +241,38 @@ def create_app(
         # Reply immediately; forwarding happens in the background.
         schedule_event(app, event.id)
         return {"id": event.id, "duplicate": False, "status": "pending"}
+
+    @app.get("/events/failed/summary")
+    async def failed_summary():
+        failures = await asyncio.to_thread(recent_failures, app.state.db_path)
+        if not failures:
+            return {"count": 0, "summary": "No failed events."}
+
+        api_key = os.getenv("GROQ_API_KEY")
+        if not api_key:
+            raise HTTPException(
+                status_code=503,
+                detail="Set GROQ_API_KEY to use the failure summary.",
+            )
+
+        response = await app.state.http.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={
+                "model": "llama-3.1-8b-instant",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Summarize these webhook failures in plain English:\n"
+                        + json.dumps(failures),
+                    }
+                ],
+            },
+        )
+        response.raise_for_status()
+        summary = response.json()["choices"][0]["message"]["content"]
+
+        return {"count": len(failures), "summary": summary}
 
     @app.get("/events/{event_id}")
     async def read_event(event_id: str):
