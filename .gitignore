@@ -227,3 +227,7 @@ __marimo__/
 # Task 3 generated output
 clean.csv
 rejected.csv
+
+# Task 4 generated database
+events.db
+events.db-*
