@@ -1,12 +1,18 @@
+import asyncio
 import json
 import os
+import random
 import sqlite3
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
+
+DEFAULT_FORWARD_URL = "https://httpbin.org/status/200,500,503"
+MAX_ATTEMPTS = 5
 
 
 class EventIn(BaseModel):
@@ -91,37 +97,145 @@ def get_stats(db_path):
     return counts
 
 
-def create_app(db_path=None):
+def update_event(db_path, event_id, status, attempt_count, last_error):
+    with connect(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE events
+            SET status = ?, attempt_count = ?, last_error = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (status, attempt_count, last_error, now(), event_id),
+        )
+
+
+def pending_event_ids(db_path):
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT id FROM events WHERE status = 'pending' ORDER BY updated_at"
+        ).fetchall()
+
+    return [row["id"] for row in rows]
+
+
+async def deliver_event(app, event_id):
+    """Forward one event, retrying with exponential backoff and jitter."""
+    event = await asyncio.to_thread(get_event, app.state.db_path, event_id)
+    if event is None or event["status"] != "pending":
+        return
+
+    body = {"id": event["id"], "type": event["type"], "payload": event["payload"]}
+    last_error = event["last_error"]
+
+    first_attempt = event["attempt_count"] + 1
+    for attempt in range(first_attempt, app.state.max_attempts + 1):
+        try:
+            response = await app.state.http.post(app.state.forward_url, json=body)
+
+            if response.is_success:
+                await asyncio.to_thread(
+                    update_event,
+                    app.state.db_path,
+                    event_id,
+                    "delivered",
+                    attempt,
+                    None,
+                )
+                return
+
+            last_error = f"HTTP {response.status_code}"
+
+        except httpx.HTTPError as error:
+            last_error = f"{type(error).__name__}: {error}"
+
+        if attempt < app.state.max_attempts:
+            await asyncio.to_thread(
+                update_event,
+                app.state.db_path,
+                event_id,
+                "pending",
+                attempt,
+                last_error,
+            )
+            delay = app.state.base_backoff * (2 ** (attempt - 1))
+            jitter = random.uniform(0, app.state.max_jitter)
+            await asyncio.sleep(delay + jitter)
+
+    await asyncio.to_thread(
+        update_event,
+        app.state.db_path,
+        event_id,
+        "failed",
+        app.state.max_attempts,
+        last_error,
+    )
+
+
+def schedule_event(app, event_id):
+    task = asyncio.create_task(deliver_event(app, event_id))
+    app.state.tasks.add(task)
+    task.add_done_callback(app.state.tasks.discard)
+
+
+def create_app(
+    db_path=None,
+    forward_url=None,
+    max_attempts=MAX_ATTEMPTS,
+    base_backoff=0.5,
+    max_jitter=0.3,
+    transport=None,
+):
     db = db_path or os.getenv("EVENTS_DB_PATH", "events.db")
+    url = forward_url or os.getenv("FORWARD_URL", DEFAULT_FORWARD_URL)
 
     @asynccontextmanager
     async def lifespan(app):
         init_db(db)
         app.state.db_path = db
+        app.state.forward_url = url
+        app.state.max_attempts = max_attempts
+        app.state.base_backoff = base_backoff
+        app.state.max_jitter = max_jitter
+        app.state.tasks = set()
+        app.state.http = httpx.AsyncClient(timeout=10, transport=transport)
+
+        for event_id in await asyncio.to_thread(pending_event_ids, db):
+            schedule_event(app, event_id)
+
         yield
+
+        tasks = list(app.state.tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await app.state.http.aclose()
 
     app = FastAPI(title="Webhook Ingestion Service", lifespan=lifespan)
 
     @app.post("/events", status_code=202)
     async def create_event(event: EventIn, response: Response):
-        created = insert_event(app.state.db_path, event.id, event.type, event.payload)
+        created = await asyncio.to_thread(
+            insert_event, app.state.db_path, event.id, event.type, event.payload
+        )
 
         if not created:
             response.status_code = 200
             return {"id": event.id, "duplicate": True}
 
+        # Reply immediately; forwarding happens in the background.
+        schedule_event(app, event.id)
         return {"id": event.id, "duplicate": False, "status": "pending"}
 
     @app.get("/events/{event_id}")
     async def read_event(event_id: str):
-        event = get_event(app.state.db_path, event_id)
+        event = await asyncio.to_thread(get_event, app.state.db_path, event_id)
         if event is None:
             raise HTTPException(status_code=404, detail="Event not found")
         return event
 
     @app.get("/stats")
     async def read_stats():
-        return get_stats(app.state.db_path)
+        return await asyncio.to_thread(get_stats, app.state.db_path)
 
     return app
 
