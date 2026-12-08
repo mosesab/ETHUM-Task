@@ -94,8 +94,10 @@ bounded memory (or SQLite/DuckDB on disk).
 
 ```bash
 cd task4
-uvicorn app:app --reload
+python app.py
 ```
+
+The service starts on `http://127.0.0.1:8000`.
 
 The SQLite file defaults to `events.db`; override it with `EVENTS_DB_PATH`.
 The forward target defaults to `https://httpbin.org/status/200,500,503`; override
