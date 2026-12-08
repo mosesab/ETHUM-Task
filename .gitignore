@@ -223,3 +223,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Task 3 generated output
+clean.csv
+rejected.csv
