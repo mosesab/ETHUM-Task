@@ -124,11 +124,11 @@ forwarded by an asyncio background task, so POST does not wait. A failed forward
 is retried up to 5 times with exponential backoff and jitter, then marked
 `failed`. On startup the service scans pending rows and resumes them.
 
-The summary endpoint uses Groq's free tier. Export a key before starting the
+The summary endpoint uses Gemini's free tier. Export a key before starting the
 server (it is never stored in the repo):
 
 ```bash
-export GROQ_API_KEY="your_key_here"
+export GEMINI_API_KEY="your_key_here"
 ```
 
 ```bash

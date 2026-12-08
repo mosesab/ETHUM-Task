@@ -135,8 +135,20 @@ def test_restart_resumes_pending_events(tmp_path):
         assert client.get("/events/evt_recover").json()["attempt_count"] == 3
 
 
+def insert_failed_event(db_path):
+    with connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO events
+                (id, type, payload, status, attempt_count, last_error, updated_at)
+            VALUES
+                ('e1', 't', '{}', 'failed', 5, 'HTTP 503', '2026-01-01')
+            """
+        )
+
+
 def test_failed_summary_without_api_key(tmp_path, monkeypatch):
-    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     transport = httpx.MockTransport(lambda request: httpx.Response(200))
     app = create_app(db_path=str(tmp_path / "events.db"), transport=transport)
 
@@ -145,15 +157,29 @@ def test_failed_summary_without_api_key(tmp_path, monkeypatch):
         assert empty.status_code == 200
         assert empty.json() == {"count": 0, "summary": "No failed events."}
 
-        with connect(app.state.db_path) as conn:
-            conn.execute(
-                """
-                INSERT INTO events
-                    (id, type, payload, status, attempt_count, last_error, updated_at)
-                VALUES
-                    ('e1', 't', '{}', 'failed', 5, 'HTTP 503', '2026-01-01')
-                """
-            )
+        insert_failed_event(app.state.db_path)
 
         response = client.get("/events/failed/summary")
         assert response.status_code == 503
+
+
+def test_failed_summary_uses_gemini(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    def handler(request):
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "All deliveries failed."}]}}]},
+        )
+
+    app = create_app(
+        db_path=str(tmp_path / "events.db"),
+        transport=httpx.MockTransport(handler),
+    )
+
+    with TestClient(app) as client:
+        insert_failed_event(app.state.db_path)
+
+        response = client.get("/events/failed/summary")
+        assert response.status_code == 200
+        assert response.json() == {"count": 1, "summary": "All deliveries failed."}

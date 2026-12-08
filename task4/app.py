@@ -248,29 +248,21 @@ def create_app(
         if not failures:
             return {"count": 0, "summary": "No failed events."}
 
-        api_key = os.getenv("GROQ_API_KEY")
+        api_key = os.getenv("GEMINI_API_KEY")
         if not api_key:
             raise HTTPException(
                 status_code=503,
-                detail="Set GROQ_API_KEY to use the failure summary.",
+                detail="Set GEMINI_API_KEY to use the failure summary.",
             )
 
+        prompt = "Summarize these webhook failures in plain English:\n" + json.dumps(failures)
         response = await app.state.http.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}"},
-            json={
-                "model": "llama-3.1-8b-instant",
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": "Summarize these webhook failures in plain English:\n"
-                        + json.dumps(failures),
-                    }
-                ],
-            },
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+            headers={"x-goog-api-key": api_key},
+            json={"contents": [{"parts": [{"text": prompt}]}]},
         )
         response.raise_for_status()
-        summary = response.json()["choices"][0]["message"]["content"]
+        summary = response.json()["candidates"][0]["content"]["parts"][0]["text"]
 
         return {"count": len(failures), "summary": summary}
 
